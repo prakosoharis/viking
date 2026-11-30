@@ -225,7 +225,54 @@ async function sendInvoiceEmail(user, uploads, sessionNumber) {
   }
 }
 
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[char]));
+
+// 6-digit password reset code, sent to the user's recovery email
+async function sendPasswordResetEmail(user, code, ttlMinutes) {
+  try {
+    const sendSmtpEmail = new brevo.SendSmtpEmail();
+    sendSmtpEmail.sender = { name: 'CLICKZ', email: `no-reply@${process.env.EMAIL_FROM_DOMAIN}` };
+    sendSmtpEmail.to = [{ email: user.recovery_email }];
+    sendSmtpEmail.subject = `${code} is your CLICKZ reset code`;
+    sendSmtpEmail.htmlContent = `
+      <!DOCTYPE html>
+      <html>
+      <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
+        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+          <h2 style="color: #4F46E5;">Reset your password</h2>
+          <p>Someone asked to reset the password for the CLICKZ account
+            <strong>${escapeHtml(user.company_name || user.phone_number)}</strong>.
+            Enter this code in the app to choose a new password:</p>
+          <p style="font-size: 32px; font-weight: bold; letter-spacing: 8px; background: #f3f4f6; padding: 16px 24px; border-radius: 8px; display: inline-block; margin: 8px 0;">
+            ${code}
+          </p>
+          <p style="color: #666; font-size: 14px;">The code is valid for ${ttlMinutes} minutes and can be used once.
+            Never share it with anyone. If you didn't ask for this, you can ignore this email;
+            your password stays the same.</p>
+        </div>
+      </body>
+      </html>
+    `;
+
+    await apiInstance.sendTransacEmail(sendSmtpEmail);
+    console.log(`✅ Password reset email sent to ${user.recovery_email} (${user.phone_number})`);
+    return { success: true };
+  } catch (error) {
+    let errorMessage = error.message;
+    if (error.response && error.response.body) {
+      errorMessage = JSON.stringify(error.response.body);
+    }
+
+    // Log only the message: the full error object contains the request headers, including the Brevo API key
+    console.error('❌ Password reset email failed:', errorMessage);
+    return { success: false, error: errorMessage };
+  }
+}
+
 module.exports = {
   sendInvoiceEmail,
+  sendPasswordResetEmail,
   generateEmailAddress
 };

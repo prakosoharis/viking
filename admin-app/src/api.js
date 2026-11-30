@@ -67,6 +67,43 @@ class ApiService {
     };
   }
 
+  // ---------- Admin accounts ----------
+  async getMe() {
+    return this.requestJson('/admin/me', {}, 'Failed to load your account');
+  }
+
+  async getAdmins() {
+    return this.requestJson('/admin/admins', {}, 'Failed to fetch admins');
+  }
+
+  async createAdmin(username, password) {
+    return this.requestJson(
+      '/admin/admins',
+      { method: 'POST', ...this.jsonBody({ username, password }) },
+      'Failed to create admin'
+    );
+  }
+
+  async deleteAdmin(adminId) {
+    return this.requestJson(
+      `/admin/admins/${adminId}`,
+      { method: 'DELETE' },
+      'Failed to delete admin'
+    );
+  }
+
+  async changePassword(currentPassword, newPassword) {
+    const data = await this.requestJson(
+      '/admin/password',
+      { method: 'PUT', ...this.jsonBody({ current_password: currentPassword, new_password: newPassword }) },
+      'Failed to change password'
+    );
+
+    // The old token stops working after a password change
+    localStorage.setItem(TOKEN_KEY, data.token);
+    return data;
+  }
+
   // ---------- Admin endpoints ----------
   async getUsersWithUploads() {
     return this.requestJson('/admin/users-with-uploads', {}, 'Failed to fetch users');

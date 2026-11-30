@@ -4,16 +4,20 @@ const cors = require('cors');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
-const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 require('dotenv').config();
 
 // Email service
-const { sendInvoiceEmail } = require('./emailService');
+const { sendInvoiceEmail, sendPasswordResetEmail } = require('./emailService');
 const { MAX_FILES, MAX_TOTAL_MB, MAX_TOTAL_BYTES, checkUploadLimits } = require('./uploadLimits');
+const { hashPassword, verifyPassword, validatePassword, createResetCode, resetCodeMatches } = require('./passwords');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
+
+// Requests arrive through nginx (and the Docker network), so take the client IP from X-Forwarded-For.
+// Without this every request has the same IP and the login throttle would lock out everyone at once.
+app.set('trust proxy', 'loopback, uniquelocal');
 
 // Middleware - CORS FIRST
 // CORS configuration with explicit options
@@ -55,7 +59,10 @@ if (!fs.existsSync(clientAdsDir)) {
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://admin:admin123@localhost:27017/invoice_db?authSource=admin';
 
 mongoose.connect(MONGODB_URI)
-  .then(() => console.log('✅ Connected to MongoDB'))
+  .then(async () => {
+    console.log('✅ Connected to MongoDB');
+    await seedFirstAdmin();
+  })
   .catch(err => console.error('❌ MongoDB connection error:', err));
 
 // Mongoose Schemas
@@ -69,7 +76,43 @@ const userSchema = new mongoose.Schema({
   address: { type: String },
   zip_code: { type: String },
   company_email: { type: String },
-  updated_at: { type: Date, default: Date.now }
+  updated_at: { type: Date, default: Date.now },
+  // Login: phone number + password. company_email receives the invoices (often an accounting inbox),
+  // so password-reset codes go to a separate recovery email instead.
+  password_hash: { type: String, select: false },
+  password_set_at: { type: Date },
+  recovery_email: { type: String },
+  reset_code_hash: { type: String, select: false },
+  reset_code_expires: { type: Date, select: false },
+  reset_code_attempts: { type: Number, select: false }
+});
+
+// Never send password or reset-code data to a client, even when it was loaded for a check
+const hideUserSecrets = (doc, ret) => {
+  delete ret.password_hash;
+  delete ret.reset_code_hash;
+  delete ret.reset_code_expires;
+  delete ret.reset_code_attempts;
+  return ret;
+};
+userSchema.set('toJSON', { transform: hideUserSecrets });
+userSchema.set('toObject', { transform: hideUserSecrets });
+
+// Admin dashboard accounts
+const adminSchema = new mongoose.Schema({
+  username: { type: String, required: true, unique: true, lowercase: true, trim: true },
+  password_hash: { type: String, required: true },
+  password_changed_at: { type: Date, default: Date.now },
+  created_by: { type: String },
+  created_at: { type: Date, default: Date.now },
+  last_login_at: { type: Date }
+});
+
+adminSchema.set('toJSON', {
+  transform: (doc, ret) => {
+    delete ret.password_hash;
+    return ret;
+  }
 });
 
 const uploadSchema = new mongoose.Schema({
@@ -91,6 +134,7 @@ const uploadSchema = new mongoose.Schema({
 
 const User = mongoose.model('User', userSchema);
 const Upload = mongoose.model('Upload', uploadSchema);
+const Admin = mongoose.model('Admin', adminSchema);
 
 // Client Advertisement Schema
 const clientAdvertisementSchema = new mongoose.Schema({
@@ -213,77 +257,182 @@ const validateUserData = (data) => {
     errors.push('Phone number must be numeric or start with +');
   }
 
+  // Optional login fields
+  if (data.recovery_email && data.recovery_email.trim() && !isValidEmail(data.recovery_email.trim())) {
+    errors.push('Invalid recovery email format');
+  }
+
+  if (data.password) {
+    const passwordError = validatePassword(data.password);
+    if (passwordError) {
+      errors.push(passwordError);
+    }
+  }
+
   return errors;
 };
 
-// ==================== ADMIN AUTHENTICATION ====================
+// ==================== AUTHENTICATION ====================
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const ADMIN_USERNAME = process.env.ADMIN_USERNAME;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
 const TOKEN_TTL_SECONDS = 12 * 60 * 60;
+const USER_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60;
+const RESET_CODE_TTL_MINUTES = 15;
+const MAX_RESET_CODE_ATTEMPTS = 5;
 
-if (!JWT_SECRET || !ADMIN_USERNAME || !ADMIN_PASSWORD) {
-  console.error('❌ JWT_SECRET, ADMIN_USERNAME and ADMIN_PASSWORD must be set in .env');
+// The current mobile app logs in with the phone number only and uploads without a token.
+// Keep this on until the updated mobile app is live, then set LEGACY_PHONE_LOGIN=false
+// so every login needs a password and every upload needs a token.
+const LEGACY_PHONE_LOGIN = process.env.LEGACY_PHONE_LOGIN !== 'false';
+
+if (!JWT_SECRET) {
+  console.error('❌ JWT_SECRET must be set in .env');
   process.exit(1);
 }
 
-// Constant-time compare so a wrong password cannot be found by timing
-const safeEqual = (a, b) => {
-  const bufA = Buffer.from(String(a));
-  const bufB = Buffer.from(String(b));
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-};
+// The first admin comes from ADMIN_USERNAME/ADMIN_PASSWORD in .env. After that, admin accounts
+// live in the database and are managed from the dashboard; the .env values are no longer used.
+async function seedFirstAdmin() {
+  try {
+    if (await Admin.countDocuments() > 0) return;
 
-// Throttle failed logins per IP
+    if (!ADMIN_USERNAME || !ADMIN_PASSWORD) {
+      console.warn('⚠️ No admin accounts yet: set ADMIN_USERNAME and ADMIN_PASSWORD in .env to create the first one');
+      return;
+    }
+
+    await Admin.create({
+      username: ADMIN_USERNAME,
+      password_hash: await hashPassword(ADMIN_PASSWORD),
+      created_by: '.env'
+    });
+    console.log(`✅ First admin account created from .env: ${ADMIN_USERNAME}`);
+  } catch (error) {
+    console.error('❌ Could not create the first admin account:', error.message);
+  }
+}
+
+// Throttle failed attempts per IP (keys are prefixed per purpose, e.g. "admin:1.2.3.4")
 const loginAttempts = new Map();
 const MAX_ATTEMPTS = 10;
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
 
-const tooManyAttempts = (ip) => {
-  const entry = loginAttempts.get(ip);
+const tooManyAttempts = (key) => {
+  const entry = loginAttempts.get(key);
   if (!entry) return false;
   if (Date.now() - entry.first > ATTEMPT_WINDOW_MS) {
-    loginAttempts.delete(ip);
+    loginAttempts.delete(key);
     return false;
   }
   return entry.count >= MAX_ATTEMPTS;
 };
 
-const recordFailure = (ip) => {
-  const entry = loginAttempts.get(ip);
+const recordFailure = (key) => {
+  const entry = loginAttempts.get(key);
   if (!entry || Date.now() - entry.first > ATTEMPT_WINDOW_MS) {
-    loginAttempts.set(ip, { count: 1, first: Date.now() });
+    loginAttempts.set(key, { count: 1, first: Date.now() });
   } else {
     entry.count += 1;
   }
 };
 
-const requireAdmin = (req, res, next) => {
+const getBearerToken = (req) => {
   const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  return header.startsWith('Bearer ') ? header.slice(7) : null;
+};
+
+const signAdminToken = (admin) =>
+  jwt.sign({ role: 'admin', sub: String(admin._id), username: admin.username }, JWT_SECRET, {
+    expiresIn: TOKEN_TTL_SECONDS
+  });
+
+const signUserToken = (user) =>
+  jwt.sign({ role: 'user', sub: String(user._id) }, JWT_SECRET, {
+    expiresIn: USER_TOKEN_TTL_SECONDS
+  });
+
+// Returns the account a token belongs to, or null when the token is invalid, expired, for another
+// role, or for a deleted account. Tokens issued before the account's last password change are
+// rejected too, so changing a password logs out every other session.
+const findTokenAccount = async (token, role, Model, changedAtField) => {
+  try {
+    const payload = jwt.verify(token, JWT_SECRET);
+    if (payload.role !== role) return null;
+
+    const account = await Model.findById(payload.sub);
+    if (!account) return null;
+
+    const changedAt = account[changedAtField];
+    if (changedAt && payload.iat < Math.floor(changedAt.getTime() / 1000)) return null;
+
+    return account;
+  } catch (error) {
+    return null;
+  }
+};
+
+const requireAdmin = async (req, res, next) => {
+  const token = getBearerToken(req);
 
   if (!token) {
     return res.status(401).json({ error: 'Authentication required' });
   }
 
-  try {
-    req.admin = jwt.verify(token, JWT_SECRET);
-    next();
-  } catch (error) {
+  const admin = await findTokenAccount(token, 'admin', Admin, 'password_changed_at');
+  if (!admin) {
     return res.status(401).json({ error: 'Invalid or expired token' });
   }
+
+  req.admin = admin;
+  next();
+};
+
+const requireUser = async (req, res, next) => {
+  const token = getBearerToken(req);
+  const user = token && await findTokenAccount(token, 'user', User, 'password_set_at');
+
+  if (!user) {
+    return res.status(401).json({ error: 'Session expired. Please log in again.', code: 'LOGIN_REQUIRED' });
+  }
+
+  req.user = user;
+  next();
+};
+
+// Upload routes: the web app sends a user token; the current mobile app sends none,
+// which is allowed only while LEGACY_PHONE_LOGIN is on.
+const authenticateUploader = async (req, res, next) => {
+  if (!getBearerToken(req) && LEGACY_PHONE_LOGIN) {
+    req.user = null;
+    return next();
+  }
+
+  return requireUser(req, res, next);
+};
+
+// With a token, a request may only touch the logged-in user's own uploads
+const isOtherUser = (req, userId) => Boolean(req.user) && String(req.user._id) !== String(userId);
+
+const setUserPassword = async (user, password) => {
+  user.password_hash = await hashPassword(password);
+  user.password_set_at = new Date();
+  user.reset_code_hash = undefined;
+  user.reset_code_expires = undefined;
+  user.reset_code_attempts = undefined;
+  user.updated_at = new Date();
+  await user.save();
 };
 
 // ==================== ROUTES ====================
 
 // Admin login - issues a token used by every /api/admin route
-app.post('/api/admin/login', (req, res) => {
-  const ip = req.ip;
+app.post('/api/admin/login', async (req, res) => {
+  const throttleKey = `admin:${req.ip}`;
   const { username, password } = req.body;
 
-  if (tooManyAttempts(ip)) {
+  if (tooManyAttempts(throttleKey)) {
     return res.status(429).json({ error: 'Too many failed attempts. Try again later.' });
   }
 
@@ -291,18 +440,24 @@ app.post('/api/admin/login', (req, res) => {
     return res.status(400).json({ error: 'Username and password are required' });
   }
 
-  if (!safeEqual(username, ADMIN_USERNAME) || !safeEqual(password, ADMIN_PASSWORD)) {
-    recordFailure(ip);
-    console.warn(`⚠️ Failed admin login from ${ip}`);
-    return res.status(401).json({ error: 'Invalid username or password' });
+  try {
+    const admin = await Admin.findOne({ username: String(username).toLowerCase().trim() });
+
+    if (!admin || !(await verifyPassword(password, admin.password_hash))) {
+      recordFailure(throttleKey);
+      console.warn(`⚠️ Failed admin login from ${req.ip}`);
+      return res.status(401).json({ error: 'Invalid username or password' });
+    }
+
+    loginAttempts.delete(throttleKey);
+    admin.last_login_at = new Date();
+    await admin.save();
+
+    res.json({ token: signAdminToken(admin), expires_in: TOKEN_TTL_SECONDS, admin });
+  } catch (error) {
+    console.error('Admin login error:', error);
+    res.status(500).json({ error: 'Server error during login' });
   }
-
-  loginAttempts.delete(ip);
-  const token = jwt.sign({ role: 'admin', username: ADMIN_USERNAME }, JWT_SECRET, {
-    expiresIn: TOKEN_TTL_SECONDS
-  });
-
-  res.json({ token, expires_in: TOKEN_TTL_SECONDS });
 });
 
 // Health Check
@@ -312,8 +467,148 @@ app.get('/api/health', (req, res) => {
 
 // ==================== USER ROUTES ====================
 
+const NOT_REGISTERED_MESSAGE = 'Phone number not registered. Please contact your administrator to create an account.';
+
 // User login - CHECK ONLY (no auto-creation)
+// Web app: phone number + password, returns { user, token }.
+// Current mobile app: phone number only, returns the user (only while LEGACY_PHONE_LOGIN is on).
 app.post('/api/users/login', async (req, res) => {
+  try {
+    const { phone_number, password } = req.body;
+
+    if (!phone_number) {
+      return res.status(400).json({ error: 'Phone number is required' });
+    }
+
+    if (password === undefined) {
+      if (!LEGACY_PHONE_LOGIN) {
+        return res.status(401).json({
+          error: 'Please update the app and log in with your password.',
+          code: 'PASSWORD_REQUIRED'
+        });
+      }
+
+      const user = await User.findOne({ phone_number });
+
+      if (!user) {
+        return res.status(404).json({ error: NOT_REGISTERED_MESSAGE });
+      }
+
+      return res.json(user);
+    }
+
+    const throttleKey = `user:${req.ip}`;
+    if (tooManyAttempts(throttleKey)) {
+      return res.status(429).json({ error: 'Too many failed attempts. Try again later.' });
+    }
+
+    const user = await User.findOne({ phone_number: String(phone_number).trim() }).select('+password_hash');
+
+    if (user && !user.password_hash) {
+      return res.status(403).json({
+        error: 'This account has no password yet.',
+        code: 'PASSWORD_NOT_SET',
+        can_set_up: LEGACY_PHONE_LOGIN
+      });
+    }
+
+    if (!user || !(await verifyPassword(String(password), user.password_hash))) {
+      recordFailure(throttleKey);
+      return res.status(401).json({ error: 'Invalid phone number or password' });
+    }
+
+    loginAttempts.delete(throttleKey);
+    res.json({ user, token: signUserToken(user) });
+  } catch (error) {
+    console.error('Login error:', error);
+    res.status(500).json({ error: 'Server error during login' });
+  }
+});
+
+// First-time password for accounts created before passwords existed. Only available while
+// LEGACY_PHONE_LOGIN is on, because until then the phone number alone already gives access.
+app.post('/api/users/setup-password', async (req, res) => {
+  try {
+    const { phone_number, new_password } = req.body;
+
+    if (!LEGACY_PHONE_LOGIN) {
+      return res.status(403).json({
+        error: 'Use "Forgot password" or ask your administrator to set a password for you.'
+      });
+    }
+
+    if (!phone_number) {
+      return res.status(400).json({ error: 'Phone number is required' });
+    }
+
+    const passwordError = validatePassword(new_password);
+    if (passwordError) {
+      return res.status(400).json({ error: passwordError });
+    }
+
+    const user = await User.findOne({ phone_number: String(phone_number).trim() }).select('+password_hash');
+
+    if (!user) {
+      return res.status(404).json({ error: NOT_REGISTERED_MESSAGE });
+    }
+
+    if (user.password_hash) {
+      return res.status(409).json({
+        error: 'This account already has a password. Log in with it or use "Forgot password".'
+      });
+    }
+
+    await setUserPassword(user, new_password);
+    res.json({ user, token: signUserToken(user) });
+  } catch (error) {
+    console.error('Setup password error:', error);
+    res.status(500).json({ error: 'Server error setting password' });
+  }
+});
+
+// Change own password (web app)
+app.put('/api/users/me/password', requireUser, async (req, res) => {
+  try {
+    const { current_password, new_password } = req.body;
+    const throttleKey = `user:${req.ip}`;
+
+    if (tooManyAttempts(throttleKey)) {
+      return res.status(429).json({ error: 'Too many failed attempts. Try again later.' });
+    }
+
+    const user = await User.findById(req.user._id).select('+password_hash');
+
+    if (!(await verifyPassword(String(current_password || ''), user.password_hash))) {
+      recordFailure(throttleKey);
+      return res.status(400).json({ error: 'Current password is incorrect' });
+    }
+
+    const passwordError = validatePassword(new_password);
+    if (passwordError) {
+      return res.status(400).json({ error: passwordError });
+    }
+
+    await setUserPassword(user, new_password);
+    // The old token stops working after a password change, so hand out a new one
+    res.json({ user, token: signUserToken(user) });
+  } catch (error) {
+    console.error('Change password error:', error);
+    res.status(500).json({ error: 'Server error changing password' });
+  }
+});
+
+// Forgot password: emails a 6-digit reset code to the account's recovery email.
+// A code works in the web app and, later, inside the mobile app (a link would open the website).
+// Always answers the same way, so it doesn't reveal which accounts exist or have a recovery email.
+app.post('/api/users/forgot-password', async (req, res) => {
+  const throttleKey = `reset:${req.ip}`;
+
+  if (tooManyAttempts(throttleKey)) {
+    return res.status(429).json({ error: 'Too many requests. Try again later.' });
+  }
+  // Every request counts, so this can't be used to flood someone's inbox
+  recordFailure(throttleKey);
+
   try {
     const { phone_number } = req.body;
 
@@ -321,18 +616,72 @@ app.post('/api/users/login', async (req, res) => {
       return res.status(400).json({ error: 'Phone number is required' });
     }
 
-    const user = await User.findOne({ phone_number });
+    const user = await User.findOne({ phone_number: String(phone_number).trim() });
 
-    if (!user) {
-      return res.status(404).json({
-        error: 'Phone number not registered. Please contact your administrator to create an account.'
-      });
+    if (user && user.recovery_email) {
+      // A new code replaces the previous one and resets the wrong-attempt counter
+      const { code, codeHash } = createResetCode(user._id);
+      user.reset_code_hash = codeHash;
+      user.reset_code_expires = new Date(Date.now() + RESET_CODE_TTL_MINUTES * 60 * 1000);
+      user.reset_code_attempts = 0;
+      await user.save();
+
+      // Not awaited, so the response time doesn't reveal whether an email was sent
+      sendPasswordResetEmail(user, code, RESET_CODE_TTL_MINUTES)
+        .catch(error => console.error('❌ Password reset email error:', error.message));
     }
 
-    res.json(user);
+    res.json({
+      message: `If this phone number has a recovery email, a 6-digit code has been sent to it. The code is valid for ${RESET_CODE_TTL_MINUTES} minutes.`
+    });
   } catch (error) {
-    console.error('Login error:', error);
-    res.status(500).json({ error: 'Server error during login' });
+    console.error('Forgot password error:', error);
+    res.status(500).json({ error: 'Server error requesting password reset' });
+  }
+});
+
+// Reset password with the emailed code. Each code allows a few wrong tries, then a new one is needed.
+app.post('/api/users/reset-password', async (req, res) => {
+  try {
+    const { phone_number, code, new_password } = req.body;
+
+    if (!phone_number || !/^\d{6}$/.test(String(code || '').trim())) {
+      return res.status(400).json({ error: 'Enter your phone number and the 6-digit code from the email' });
+    }
+
+    // Checked before the code, so a too-short password doesn't use up an attempt
+    const passwordError = validatePassword(new_password);
+    if (passwordError) {
+      return res.status(400).json({ error: passwordError });
+    }
+
+    const user = await User.findOne({ phone_number: String(phone_number).trim() })
+      .select('+reset_code_hash +reset_code_expires +reset_code_attempts');
+
+    if (!user || !user.reset_code_hash || user.reset_code_expires <= new Date()) {
+      return res.status(400).json({ error: 'This code is invalid or has expired. Please request a new one.' });
+    }
+
+    if (!resetCodeMatches(user._id, String(code).trim(), user.reset_code_hash)) {
+      user.reset_code_attempts = (user.reset_code_attempts || 0) + 1;
+
+      if (user.reset_code_attempts >= MAX_RESET_CODE_ATTEMPTS) {
+        user.reset_code_hash = undefined;
+        user.reset_code_expires = undefined;
+        user.reset_code_attempts = undefined;
+        await user.save();
+        return res.status(400).json({ error: 'Too many wrong codes. Please request a new one.' });
+      }
+
+      await user.save();
+      return res.status(400).json({ error: 'The code is incorrect. Please check the email and try again.' });
+    }
+
+    await setUserPassword(user, new_password);
+    res.json({ user, token: signUserToken(user) });
+  } catch (error) {
+    console.error('Reset password error:', error);
+    res.status(500).json({ error: 'Server error resetting password' });
   }
 });
 
@@ -360,7 +709,7 @@ const removeUploadedFiles = (files = []) => {
 };
 
 // Upload images
-app.post('/api/uploads', (req, res, next) => {
+app.post('/api/uploads', authenticateUploader, (req, res, next) => {
   upload.array('images', MAX_FILES)(req, res, (err) => {
     if (err) {
       console.error('Multer error:', err.message);
@@ -385,6 +734,11 @@ app.post('/api/uploads', (req, res, next) => {
     if (!user_id) {
       removeUploadedFiles(req.files);
       return res.status(400).json({ error: 'User ID is required' });
+    }
+
+    if (isOtherUser(req, user_id)) {
+      removeUploadedFiles(req.files);
+      return res.status(403).json({ error: 'You can only upload to your own account' });
     }
 
     if (!req.files || req.files.length === 0) {
@@ -459,12 +813,16 @@ app.post('/api/uploads', (req, res, next) => {
 });
 
 // Upload images via Base64 (iOS Safari camera workaround)
-app.post('/api/uploads-base64', async (req, res) => {
+app.post('/api/uploads-base64', authenticateUploader, async (req, res) => {
   try {
     const { user_id, files } = req.body;
 
     if (!user_id) {
       return res.status(400).json({ error: 'User ID is required' });
+    }
+
+    if (isOtherUser(req, user_id)) {
+      return res.status(403).json({ error: 'You can only upload to your own account' });
     }
 
     if (!files || files.length === 0) {
@@ -560,9 +918,13 @@ app.post('/api/uploads-base64', async (req, res) => {
 });
 
 // Get uploads by user ID
-app.get('/api/uploads/user/:userId', async (req, res) => {
+app.get('/api/uploads/user/:userId', authenticateUploader, async (req, res) => {
   try {
     const { userId } = req.params;
+
+    if (isOtherUser(req, userId)) {
+      return res.status(403).json({ error: 'You can only view your own uploads' });
+    }
     const uploads = await Upload.find({ user_id: userId }).sort({ uploaded_at: -1 });
     res.json(uploads);
   } catch (error) {
@@ -679,6 +1041,114 @@ app.get('/api/admin/users-with-uploads', requireAdmin, async (req, res) => {
   }
 });
 
+// ==================== ADMIN ACCOUNT ROUTES ====================
+
+const isValidAdminUsername = (username) => /^[a-z0-9._-]{3,32}$/.test(username);
+
+// GET /api/admin/me - The logged-in admin
+app.get('/api/admin/me', requireAdmin, (req, res) => {
+  res.json(req.admin);
+});
+
+// GET /api/admin/admins - All admin accounts
+app.get('/api/admin/admins', requireAdmin, async (req, res) => {
+  try {
+    const admins = await Admin.find().sort({ created_at: 1 });
+    res.json(admins);
+  } catch (error) {
+    console.error('Get admins error:', error);
+    res.status(500).json({ error: 'Server error fetching admins' });
+  }
+});
+
+// POST /api/admin/admins - Create another admin account
+app.post('/api/admin/admins', requireAdmin, async (req, res) => {
+  try {
+    const username = String(req.body.username || '').toLowerCase().trim();
+    const { password } = req.body;
+
+    if (!isValidAdminUsername(username)) {
+      return res.status(400).json({
+        error: 'Username must be 3-32 characters: letters, numbers, dot, dash or underscore'
+      });
+    }
+
+    const passwordError = validatePassword(password);
+    if (passwordError) {
+      return res.status(400).json({ error: passwordError });
+    }
+
+    if (await Admin.findOne({ username })) {
+      return res.status(409).json({ error: 'Username already exists' });
+    }
+
+    const admin = await Admin.create({
+      username,
+      password_hash: await hashPassword(password),
+      created_by: req.admin.username
+    });
+
+    res.status(201).json(admin);
+  } catch (error) {
+    console.error('Create admin error:', error);
+    res.status(500).json({ error: 'Server error creating admin' });
+  }
+});
+
+// DELETE /api/admin/admins/:id - Delete another admin account
+app.delete('/api/admin/admins/:id', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (String(req.admin._id) === id) {
+      return res.status(400).json({ error: 'You cannot delete your own account' });
+    }
+
+    const admin = await Admin.findByIdAndDelete(id);
+    if (!admin) {
+      return res.status(404).json({ error: 'Admin not found' });
+    }
+
+    res.json({ message: 'Admin deleted successfully' });
+  } catch (error) {
+    console.error('Delete admin error:', error);
+    res.status(500).json({ error: 'Server error deleting admin' });
+  }
+});
+
+// PUT /api/admin/password - Change own password
+app.put('/api/admin/password', requireAdmin, async (req, res) => {
+  try {
+    const { current_password, new_password } = req.body;
+    const throttleKey = `admin:${req.ip}`;
+
+    if (tooManyAttempts(throttleKey)) {
+      return res.status(429).json({ error: 'Too many failed attempts. Try again later.' });
+    }
+
+    // 400 rather than 401 here: a wrong current password must not log the admin out
+    if (!(await verifyPassword(String(current_password || ''), req.admin.password_hash))) {
+      recordFailure(throttleKey);
+      return res.status(400).json({ error: 'Current password is incorrect' });
+    }
+
+    const passwordError = validatePassword(new_password);
+    if (passwordError) {
+      return res.status(400).json({ error: passwordError });
+    }
+
+    req.admin.password_hash = await hashPassword(new_password);
+    req.admin.password_changed_at = new Date();
+    await req.admin.save();
+
+    // The old token stops working after a password change, so hand out a new one
+    res.json({ token: signAdminToken(req.admin), expires_in: TOKEN_TTL_SECONDS });
+  } catch (error) {
+    console.error('Change admin password error:', error);
+    res.status(500).json({ error: 'Server error changing password' });
+  }
+});
+
 // ==================== ADMIN USER MANAGEMENT ROUTES ====================
 
 // GET /api/admin/users - Get all users with optional search
@@ -708,7 +1178,7 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
 // POST /api/admin/users - Create new user (registration)
 app.post('/api/admin/users', requireAdmin, async (req, res) => {
   try {
-    const { company_name, org_nr, address, zip_code, company_email, phone_number } = req.body;
+    const { company_name, org_nr, address, zip_code, company_email, phone_number, recovery_email, password } = req.body;
 
     // Validate all fields
     const errors = validateUserData(req.body);
@@ -730,10 +1200,17 @@ app.post('/api/admin/users', requireAdmin, async (req, res) => {
       address,
       zip_code,
       company_email,
+      recovery_email: recovery_email && recovery_email.trim() ? recovery_email.trim() : undefined,
       role: 'user',
       created_at: new Date(),
       updated_at: new Date()
     });
+
+    // Without a password the user creates one at first login (while LEGACY_PHONE_LOGIN is on)
+    if (password) {
+      newUser.password_hash = await hashPassword(password);
+      newUser.password_set_at = new Date();
+    }
 
     await newUser.save();
     res.status(201).json(newUser);
@@ -747,7 +1224,7 @@ app.post('/api/admin/users', requireAdmin, async (req, res) => {
 app.put('/api/admin/users/:id', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const { company_name, org_nr, address, zip_code, company_email, phone_number } = req.body;
+    const { company_name, org_nr, address, zip_code, company_email, phone_number, recovery_email, password } = req.body;
 
     // Validate all fields
     const errors = validateUserData(req.body);
@@ -778,7 +1255,17 @@ app.put('/api/admin/users/:id', requireAdmin, async (req, res) => {
     user.phone_number = phone_number;
     user.updated_at = new Date();
 
-    await user.save();
+    // Only touch the login fields when they are sent; an empty password keeps the current one
+    if (recovery_email !== undefined) {
+      user.recovery_email = String(recovery_email || '').trim() || undefined;
+    }
+
+    if (password) {
+      await setUserPassword(user, password);
+    } else {
+      await user.save();
+    }
+
     res.json(user);
   } catch (error) {
     console.error('Update user error:', error);
