@@ -229,13 +229,13 @@ const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 }[char]));
 
-// Password reset link for the web app, sent to the user's recovery email
-async function sendPasswordResetEmail(user, resetUrl) {
+// 6-digit password reset code, sent to the user's recovery email
+async function sendPasswordResetEmail(user, code, ttlMinutes) {
   try {
     const sendSmtpEmail = new brevo.SendSmtpEmail();
     sendSmtpEmail.sender = { name: 'CLICKZ', email: `no-reply@${process.env.EMAIL_FROM_DOMAIN}` };
     sendSmtpEmail.to = [{ email: user.recovery_email }];
-    sendSmtpEmail.subject = 'Reset your CLICKZ password';
+    sendSmtpEmail.subject = `${code} is your CLICKZ reset code`;
     sendSmtpEmail.htmlContent = `
       <!DOCTYPE html>
       <html>
@@ -243,14 +243,14 @@ async function sendPasswordResetEmail(user, resetUrl) {
         <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
           <h2 style="color: #4F46E5;">Reset your password</h2>
           <p>Someone asked to reset the password for the CLICKZ account
-            <strong>${escapeHtml(user.company_name || user.phone_number)}</strong>.</p>
-          <p>
-            <a href="${resetUrl}" style="display: inline-block; background: #2563eb; color: #fff; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: bold;">
-              Choose a new password
-            </a>
+            <strong>${escapeHtml(user.company_name || user.phone_number)}</strong>.
+            Enter this code in the app to choose a new password:</p>
+          <p style="font-size: 32px; font-weight: bold; letter-spacing: 8px; background: #f3f4f6; padding: 16px 24px; border-radius: 8px; display: inline-block; margin: 8px 0;">
+            ${code}
           </p>
-          <p style="color: #666; font-size: 14px;">This link is valid for 1 hour and can be used once.
-            If you didn't ask for this, you can ignore this email; your password stays the same.</p>
+          <p style="color: #666; font-size: 14px;">The code is valid for ${ttlMinutes} minutes and can be used once.
+            Never share it with anyone. If you didn't ask for this, you can ignore this email;
+            your password stays the same.</p>
         </div>
       </body>
       </html>

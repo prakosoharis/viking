@@ -318,12 +318,14 @@ const useFormAction = () => {
 
 // Login Screen Component
 // Modes: 'login' (phone number + password), 'setup' (first password for accounts created
-// before passwords existed) and 'forgot' (email a reset link to the recovery email)
+// before passwords existed), 'forgot' (email a 6-digit code to the recovery email) and
+// 'reset' (enter that code and a new password)
 const LoginScreen = ({ onLogin }) => {
   const [mode, setMode] = useState('login');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [code, setCode] = useState('');
   const [notice, setNotice] = useState('');
   const { error, setError, isSubmitting, run } = useFormAction();
 
@@ -331,6 +333,7 @@ const LoginScreen = ({ onLogin }) => {
     setMode(nextMode);
     setPassword('');
     setConfirmPassword('');
+    setCode('');
     setNotice('');
     setError('');
   };
@@ -360,13 +363,31 @@ const LoginScreen = ({ onLogin }) => {
     run(async () => onLogin(await api.setupPassword(phone.trim(), password)));
   };
 
+  // Sends a (new) code and moves on to the code entry step
+  const requestCode = () => run(async () => {
+    const result = await api.forgotPassword(phone.trim());
+    setMode('reset');
+    setCode('');
+    setNotice(result.message);
+  });
+
   const handleForgot = (e) => {
     e.preventDefault();
-    setNotice('');
-    run(async () => {
-      const result = await api.forgotPassword(phone.trim());
-      setNotice(result.message);
-    });
+    requestCode();
+  };
+
+  const handleReset = (e) => {
+    e.preventDefault();
+    if (!/^\d{6}$/.test(code)) {
+      setError('Enter the 6-digit code from the email');
+      return;
+    }
+    const passwordError = newPasswordError(password, confirmPassword);
+    if (passwordError) {
+      setError(passwordError);
+      return;
+    }
+    run(async () => onLogin(await api.resetPassword(phone.trim(), code, password)));
   };
 
   if (mode === 'setup') {
@@ -405,19 +426,64 @@ const LoginScreen = ({ onLogin }) => {
       <AuthCard subtitle="Reset your password">
         <form onSubmit={handleForgot} className="space-y-6">
           <p className="text-sm text-gray-600">
-            Enter your phone number. We'll email a reset link to the recovery email on your account.
+            Enter your phone number. We'll email a 6-digit code to the recovery email on your account.
           </p>
           <div>
             <FieldLabel>Phone Number</FieldLabel>
             <PhoneInput value={phone} onChange={setPhone} />
           </div>
-          <FormMessage type="info">{notice}</FormMessage>
           <FormMessage>{error}</FormMessage>
-          <SubmitButton isSubmitting={isSubmitting}>Send Reset Link</SubmitButton>
+          <SubmitButton isSubmitting={isSubmitting}>Send Code</SubmitButton>
           <p className="text-xs text-gray-500 text-center">
             No recovery email on your account? Ask your administrator to set a new password for you.
           </p>
           <div className="text-center">
+            <LinkButton onClick={() => switchMode('login')}>Back to login</LinkButton>
+          </div>
+        </form>
+      </AuthCard>
+    );
+  }
+
+  if (mode === 'reset') {
+    return (
+      <AuthCard subtitle="Enter the code and a new password">
+        <form onSubmit={handleReset} className="space-y-6">
+          <FormMessage type="info">{notice}</FormMessage>
+          <div>
+            <FieldLabel>6-Digit Code</FieldLabel>
+            <input
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={6}
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
+              placeholder="000000"
+              className="w-full px-4 py-4 border-2 border-gray-200 rounded-xl focus:outline-none focus:border-blue-500 transition-colors text-2xl text-center tracking-[0.5em] font-semibold"
+              required
+            />
+          </div>
+          <div>
+            <FieldLabel>New Password</FieldLabel>
+            <PasswordInput
+              value={password}
+              onChange={setPassword}
+              placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
+              autoComplete="new-password"
+            />
+          </div>
+          <div>
+            <FieldLabel>Confirm Password</FieldLabel>
+            <PasswordInput value={confirmPassword} onChange={setConfirmPassword} autoComplete="new-password" />
+          </div>
+          <FormMessage>{error}</FormMessage>
+          <SubmitButton isSubmitting={isSubmitting}>Save New Password</SubmitButton>
+          <p className="text-xs text-gray-500 text-center">
+            No email? Check your spam folder, or ask your administrator to set a new password for you.
+          </p>
+          <div className="flex justify-center gap-6">
+            <LinkButton onClick={requestCode}>Send a new code</LinkButton>
             <LinkButton onClick={() => switchMode('login')}>Back to login</LinkButton>
           </div>
         </form>
@@ -440,48 +506,6 @@ const LoginScreen = ({ onLogin }) => {
         <SubmitButton isSubmitting={isSubmitting}>Log In</SubmitButton>
         <div className="text-center">
           <LinkButton onClick={() => switchMode('forgot')}>Forgot password?</LinkButton>
-        </div>
-      </form>
-    </AuthCard>
-  );
-};
-
-// Opened from the emailed reset link
-const ResetPasswordScreen = ({ token, onDone, onCancel }) => {
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const { error, setError, isSubmitting, run } = useFormAction();
-
-  const handleSubmit = (e) => {
-    e.preventDefault();
-    const passwordError = newPasswordError(password, confirmPassword);
-    if (passwordError) {
-      setError(passwordError);
-      return;
-    }
-    run(async () => onDone(await api.resetPassword(token, password)));
-  };
-
-  return (
-    <AuthCard subtitle="Choose a new password">
-      <form onSubmit={handleSubmit} className="space-y-6">
-        <div>
-          <FieldLabel>New Password</FieldLabel>
-          <PasswordInput
-            value={password}
-            onChange={setPassword}
-            placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
-            autoComplete="new-password"
-          />
-        </div>
-        <div>
-          <FieldLabel>Confirm Password</FieldLabel>
-          <PasswordInput value={confirmPassword} onChange={setConfirmPassword} autoComplete="new-password" />
-        </div>
-        <FormMessage>{error}</FormMessage>
-        <SubmitButton isSubmitting={isSubmitting}>Save New Password</SubmitButton>
-        <div className="text-center">
-          <LinkButton onClick={onCancel}>Back to login</LinkButton>
         </div>
       </form>
     </AuthCard>
@@ -1254,20 +1278,9 @@ const Dashboard = ({ user, onLogout }) => {
   );
 };
 
-// Reset links look like https://clickz.co.no/#reset=<token>
-const getResetTokenFromUrl = () => {
-  const match = window.location.hash.match(/^#reset=([a-f0-9]+)$/);
-  return match ? match[1] : null;
-};
-
-const clearResetTokenFromUrl = () => {
-  window.history.replaceState(null, '', window.location.pathname + window.location.search);
-};
-
 // Main App Component
 function App() {
   const [currentUser, setCurrentUser] = useState(null);
-  const [resetToken, setResetToken] = useState(getResetTokenFromUrl);
 
   useEffect(() => {
     // Load current user from localStorage. Sessions saved before password login
@@ -1294,29 +1307,11 @@ function App() {
     localStorage.setItem(STORAGE_KEY_CURRENT_USER, JSON.stringify(user));
   };
 
-  const closeResetScreen = () => {
-    clearResetTokenFromUrl();
-    setResetToken(null);
-  };
-
   const handleLogout = () => {
     setCurrentUser(null);
     localStorage.removeItem(STORAGE_KEY_CURRENT_USER);
     api.clearToken();
   };
-
-  if (resetToken) {
-    return (
-      <ResetPasswordScreen
-        token={resetToken}
-        onDone={(user) => {
-          closeResetScreen();
-          handleLogin(user);
-        }}
-        onCancel={closeResetScreen}
-      />
-    );
-  }
 
   return (
     <>

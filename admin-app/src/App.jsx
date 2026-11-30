@@ -497,7 +497,7 @@ const UserFormModal = ({ isOpen, onClose, onSubmit, initialData = null, isEdit =
               <p className="text-red-600 text-sm mt-1">{errors.recovery_email}</p>
             )}
             <p className="text-xs text-gray-500 mt-1">
-              Optional. "Forgot password" links are sent here (not to the company email that receives the invoices).
+              Optional. "Forgot password" codes are sent here (not to the company email that receives the invoices).
             </p>
           </div>
 

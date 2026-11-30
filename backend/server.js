@@ -10,7 +10,7 @@ require('dotenv').config();
 // Email service
 const { sendInvoiceEmail, sendPasswordResetEmail } = require('./emailService');
 const { MAX_FILES, MAX_TOTAL_MB, MAX_TOTAL_BYTES, checkUploadLimits } = require('./uploadLimits');
-const { hashPassword, verifyPassword, validatePassword, hashToken, createResetToken } = require('./passwords');
+const { hashPassword, verifyPassword, validatePassword, createResetCode, resetCodeMatches } = require('./passwords');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -78,19 +78,21 @@ const userSchema = new mongoose.Schema({
   company_email: { type: String },
   updated_at: { type: Date, default: Date.now },
   // Login: phone number + password. company_email receives the invoices (often an accounting inbox),
-  // so password-reset links go to a separate recovery email instead.
+  // so password-reset codes go to a separate recovery email instead.
   password_hash: { type: String, select: false },
   password_set_at: { type: Date },
   recovery_email: { type: String },
-  reset_token_hash: { type: String, select: false },
-  reset_token_expires: { type: Date, select: false }
+  reset_code_hash: { type: String, select: false },
+  reset_code_expires: { type: Date, select: false },
+  reset_code_attempts: { type: Number, select: false }
 });
 
-// Never send password or reset-token hashes to a client, even when they were loaded for a check
+// Never send password or reset-code data to a client, even when it was loaded for a check
 const hideUserSecrets = (doc, ret) => {
   delete ret.password_hash;
-  delete ret.reset_token_hash;
-  delete ret.reset_token_expires;
+  delete ret.reset_code_hash;
+  delete ret.reset_code_expires;
+  delete ret.reset_code_attempts;
   return ret;
 };
 userSchema.set('toJSON', { transform: hideUserSecrets });
@@ -277,8 +279,8 @@ const ADMIN_USERNAME = process.env.ADMIN_USERNAME;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
 const TOKEN_TTL_SECONDS = 12 * 60 * 60;
 const USER_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60;
-const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
-const USER_APP_URL = (process.env.USER_APP_URL || 'https://clickz.co.no').replace(/\/+$/, '');
+const RESET_CODE_TTL_MINUTES = 15;
+const MAX_RESET_CODE_ATTEMPTS = 5;
 
 // The current mobile app logs in with the phone number only and uploads without a token.
 // Keep this on until the updated mobile app is live, then set LEGACY_PHONE_LOGIN=false
@@ -416,8 +418,9 @@ const isOtherUser = (req, userId) => Boolean(req.user) && String(req.user._id) !
 const setUserPassword = async (user, password) => {
   user.password_hash = await hashPassword(password);
   user.password_set_at = new Date();
-  user.reset_token_hash = undefined;
-  user.reset_token_expires = undefined;
+  user.reset_code_hash = undefined;
+  user.reset_code_expires = undefined;
+  user.reset_code_attempts = undefined;
   user.updated_at = new Date();
   await user.save();
 };
@@ -594,7 +597,8 @@ app.put('/api/users/me/password', requireUser, async (req, res) => {
   }
 });
 
-// Forgot password: emails a reset link to the account's recovery email.
+// Forgot password: emails a 6-digit reset code to the account's recovery email.
+// A code works in the web app and, later, inside the mobile app (a link would open the website).
 // Always answers the same way, so it doesn't reveal which accounts exist or have a recovery email.
 app.post('/api/users/forgot-password', async (req, res) => {
   const throttleKey = `reset:${req.ip}`;
@@ -615,19 +619,20 @@ app.post('/api/users/forgot-password', async (req, res) => {
     const user = await User.findOne({ phone_number: String(phone_number).trim() });
 
     if (user && user.recovery_email) {
-      const { token, tokenHash } = createResetToken();
-      user.reset_token_hash = tokenHash;
-      user.reset_token_expires = new Date(Date.now() + RESET_TOKEN_TTL_MS);
+      // A new code replaces the previous one and resets the wrong-attempt counter
+      const { code, codeHash } = createResetCode(user._id);
+      user.reset_code_hash = codeHash;
+      user.reset_code_expires = new Date(Date.now() + RESET_CODE_TTL_MINUTES * 60 * 1000);
+      user.reset_code_attempts = 0;
       await user.save();
 
-      // The token goes in the URL fragment, so it never reaches web server logs.
-      // Not awaited, so the response time doesn't reveal whether an email was sent.
-      sendPasswordResetEmail(user, `${USER_APP_URL}/#reset=${token}`)
+      // Not awaited, so the response time doesn't reveal whether an email was sent
+      sendPasswordResetEmail(user, code, RESET_CODE_TTL_MINUTES)
         .catch(error => console.error('❌ Password reset email error:', error.message));
     }
 
     res.json({
-      message: 'If this phone number has a recovery email, a reset link has been sent to it. The link is valid for 1 hour.'
+      message: `If this phone number has a recovery email, a 6-digit code has been sent to it. The code is valid for ${RESET_CODE_TTL_MINUTES} minutes.`
     });
   } catch (error) {
     console.error('Forgot password error:', error);
@@ -635,27 +640,41 @@ app.post('/api/users/forgot-password', async (req, res) => {
   }
 });
 
-// Reset password with the token from the emailed link
+// Reset password with the emailed code. Each code allows a few wrong tries, then a new one is needed.
 app.post('/api/users/reset-password', async (req, res) => {
   try {
-    const { token, new_password } = req.body;
+    const { phone_number, code, new_password } = req.body;
 
-    if (!token) {
-      return res.status(400).json({ error: 'Reset token is required' });
+    if (!phone_number || !/^\d{6}$/.test(String(code || '').trim())) {
+      return res.status(400).json({ error: 'Enter your phone number and the 6-digit code from the email' });
     }
 
+    // Checked before the code, so a too-short password doesn't use up an attempt
     const passwordError = validatePassword(new_password);
     if (passwordError) {
       return res.status(400).json({ error: passwordError });
     }
 
-    const user = await User.findOne({
-      reset_token_hash: hashToken(token),
-      reset_token_expires: { $gt: new Date() }
-    });
+    const user = await User.findOne({ phone_number: String(phone_number).trim() })
+      .select('+reset_code_hash +reset_code_expires +reset_code_attempts');
 
-    if (!user) {
-      return res.status(400).json({ error: 'This reset link is invalid or has expired. Please request a new one.' });
+    if (!user || !user.reset_code_hash || user.reset_code_expires <= new Date()) {
+      return res.status(400).json({ error: 'This code is invalid or has expired. Please request a new one.' });
+    }
+
+    if (!resetCodeMatches(user._id, String(code).trim(), user.reset_code_hash)) {
+      user.reset_code_attempts = (user.reset_code_attempts || 0) + 1;
+
+      if (user.reset_code_attempts >= MAX_RESET_CODE_ATTEMPTS) {
+        user.reset_code_hash = undefined;
+        user.reset_code_expires = undefined;
+        user.reset_code_attempts = undefined;
+        await user.save();
+        return res.status(400).json({ error: 'Too many wrong codes. Please request a new one.' });
+      }
+
+      await user.save();
+      return res.status(400).json({ error: 'The code is incorrect. Please check the email and try again.' });
     }
 
     await setUserPassword(user, new_password);

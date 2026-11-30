@@ -36,14 +36,21 @@ function validatePassword(password) {
   return null;
 }
 
-// Password-reset links carry a random token; only its hash is stored in the database
-function hashToken(token) {
-  return crypto.createHash('sha256').update(String(token)).digest('hex');
+// Password resets use a 6-digit code sent by email; only its hash (tied to the account) is stored
+function hashResetCode(accountId, code) {
+  return crypto.createHash('sha256').update(`${accountId}:${code}`).digest('hex');
 }
 
-function createResetToken() {
-  const token = crypto.randomBytes(32).toString('hex');
-  return { token, tokenHash: hashToken(token) };
+function createResetCode(accountId) {
+  const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+  return { code, codeHash: hashResetCode(accountId, code) };
+}
+
+function resetCodeMatches(accountId, code, storedHash) {
+  if (!storedHash || !/^\d{6}$/.test(String(code))) return false;
+  const expected = Buffer.from(storedHash, 'hex');
+  const actual = Buffer.from(hashResetCode(accountId, code), 'hex');
+  return expected.length === actual.length && crypto.timingSafeEqual(actual, expected);
 }
 
 module.exports = {
@@ -51,6 +58,6 @@ module.exports = {
   hashPassword,
   verifyPassword,
   validatePassword,
-  hashToken,
-  createResetToken
+  createResetCode,
+  resetCodeMatches
 };

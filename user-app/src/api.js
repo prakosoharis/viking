@@ -78,10 +78,10 @@ class ApiService {
     return this.postJson('/users/forgot-password', { phone_number: phoneNumber }, 'Failed to request a reset link');
   }
 
-  async resetPassword(token, newPassword) {
+  async resetPassword(phoneNumber, code, newPassword) {
     const data = await this.postJson(
       '/users/reset-password',
-      { token, new_password: newPassword },
+      { phone_number: phoneNumber, code, new_password: newPassword },
       'Failed to reset password'
     );
     return this.saveSession(data);
