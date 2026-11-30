@@ -1,10 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { Shield, LogOut, Phone, Calendar, ChevronDown, ChevronUp, User, Image as ImageIcon, ZoomIn, ZoomOut, X, RotateCw, Maximize2, Download, Check, UserPlus, Edit2, Trash2, Search, Mail, AlertCircle, CheckCircle, Send, Clock, Upload, Plus } from 'lucide-react';
+import { Shield, LogOut, Phone, Calendar, ChevronDown, ChevronUp, User, Image as ImageIcon, ZoomIn, ZoomOut, X, RotateCw, Maximize2, Download, Check, UserPlus, Edit2, Trash2, Search, Mail, AlertCircle, CheckCircle, Send, Clock, Upload, Plus, KeyRound, Eye, EyeOff, Lock } from 'lucide-react';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
 import api from './api';
 
-// Credentials live in the backend .env; the token it issues is the session.
+// Admin accounts live in the backend database; the token it issues is the session.
+
+// Same minimum as backend/passwords.js
+const MIN_PASSWORD_LENGTH = 8;
 
 // Viking Helm Logo Component
 const VikingHelm = ({ className = "w-16 h-16", color = "currentColor" }) => (
@@ -189,15 +192,19 @@ const ImagePreview = ({ imageUrl, isOpen, onClose }) => {
 };
 
 // User Form Modal Component
+const EMPTY_USER_FORM = {
+  company_name: '',
+  org_nr: '',
+  address: '',
+  zip_code: '',
+  company_email: '',
+  phone_number: '',
+  recovery_email: '',
+  password: ''
+};
+
 const UserFormModal = ({ isOpen, onClose, onSubmit, initialData = null, isEdit = false }) => {
-  const [formData, setFormData] = useState({
-    company_name: '',
-    org_nr: '',
-    address: '',
-    zip_code: '',
-    company_email: '',
-    phone_number: ''
-  });
+  const [formData, setFormData] = useState(EMPTY_USER_FORM);
   const [errors, setErrors] = useState({});
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -210,18 +217,13 @@ const UserFormModal = ({ isOpen, onClose, onSubmit, initialData = null, isEdit =
         address: initialData.address || '',
         zip_code: initialData.zip_code || '',
         company_email: initialData.company_email || '',
-        phone_number: initialData.phone_number || ''
+        phone_number: initialData.phone_number || '',
+        recovery_email: initialData.recovery_email || '',
+        password: ''
       });
     } else {
       // Reset form when not editing
-      setFormData({
-        company_name: '',
-        org_nr: '',
-        address: '',
-        zip_code: '',
-        company_email: '',
-        phone_number: ''
-      });
+      setFormData(EMPTY_USER_FORM);
       setErrors({});
     }
   }, [initialData, isOpen]);
@@ -258,6 +260,14 @@ const UserFormModal = ({ isOpen, onClose, onSubmit, initialData = null, isEdit =
       newErrors.phone_number = 'Phone number must be numeric or start with +';
     }
 
+    if (formData.recovery_email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(formData.recovery_email.trim())) {
+      newErrors.recovery_email = 'Invalid email format';
+    }
+
+    if (formData.password && formData.password.length < MIN_PASSWORD_LENGTH) {
+      newErrors.password = `Password must be at least ${MIN_PASSWORD_LENGTH} characters`;
+    }
+
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
   };
@@ -273,14 +283,7 @@ const UserFormModal = ({ isOpen, onClose, onSubmit, initialData = null, isEdit =
     try {
       await onSubmit(formData);
       // Reset form on success
-      setFormData({
-        company_name: '',
-        org_nr: '',
-        address: '',
-        zip_code: '',
-        company_email: '',
-        phone_number: ''
-      });
+      setFormData(EMPTY_USER_FORM);
       setErrors({});
     } catch (error) {
       setErrors({ submit: error.message });
@@ -452,6 +455,52 @@ const UserFormModal = ({ isOpen, onClose, onSubmit, initialData = null, isEdit =
             </p>
           </div>
 
+          {/* Password */}
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-2">
+              {isEdit ? 'New Password' : 'Password'}
+            </label>
+            <PasswordInput
+              value={formData.password}
+              onChange={(value) => handleChange('password', value)}
+              placeholder={isEdit ? 'Leave empty to keep it unchanged' : `At least ${MIN_PASSWORD_LENGTH} characters`}
+              hasError={Boolean(errors.password)}
+            />
+            {errors.password && (
+              <p className="text-red-600 text-sm mt-1">{errors.password}</p>
+            )}
+            <p className="text-xs text-gray-500 mt-1">
+              {isEdit
+                ? (initialData?.password_set_at
+                  ? 'Leave empty to keep the current password. A new password logs the user out of the web app.'
+                  : 'This user has no password yet. Set one here, or the user creates one at first login.')
+                : 'Optional. If left empty, the user creates a password at first login.'}
+            </p>
+          </div>
+
+          {/* Recovery Email */}
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-2">
+              Recovery Email
+            </label>
+            <input
+              type="email"
+              value={formData.recovery_email}
+              onChange={(e) => handleChange('recovery_email', e.target.value)}
+              className={`w-full px-4 py-3 border-2 rounded-xl focus:outline-none transition-colors ${errors.recovery_email
+                ? 'border-red-300 focus:border-red-500'
+                : 'border-gray-200 focus:border-purple-500'
+                }`}
+              placeholder="owner@vikings.com"
+            />
+            {errors.recovery_email && (
+              <p className="text-red-600 text-sm mt-1">{errors.recovery_email}</p>
+            )}
+            <p className="text-xs text-gray-500 mt-1">
+              Optional. "Forgot password" links are sent here (not to the company email that receives the invoices).
+            </p>
+          </div>
+
           {/* Submit Error */}
           {errors.submit && (
             <div className="bg-red-50 border-2 border-red-200 text-red-600 px-4 py-3 rounded-xl text-sm">
@@ -601,6 +650,213 @@ const DeleteImageDialog = ({ isOpen, onClose, onConfirm, imageUrl }) => {
   );
 };
 
+// Password field with a show/hide toggle
+const PasswordInput = ({ value, onChange, placeholder = '••••••••', hasError = false, autoComplete = 'new-password' }) => {
+  const [visible, setVisible] = useState(false);
+
+  return (
+    <div className="relative">
+      <input
+        type={visible ? 'text' : 'password'}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        autoComplete={autoComplete}
+        className={`w-full pl-4 pr-12 py-3 border-2 rounded-xl focus:outline-none transition-colors ${hasError
+          ? 'border-red-300 focus:border-red-500'
+          : 'border-gray-200 focus:border-purple-500'
+          }`}
+      />
+      <button
+        type="button"
+        onClick={() => setVisible(prev => !prev)}
+        className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-gray-400 hover:text-gray-600"
+        title={visible ? 'Hide password' : 'Show password'}
+      >
+        {visible ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+      </button>
+    </div>
+  );
+};
+
+// Shared layout for the small password forms
+const PasswordFormModal = ({ isOpen, onClose, title, subtitle, onSubmit, submitLabel, children }) => {
+  const [error, setError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) setError('');
+  }, [isOpen]);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setIsSubmitting(true);
+    setError('');
+
+    try {
+      await onSubmit();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm animate-fade-in">
+      <div className="bg-white rounded-3xl shadow-2xl max-w-md w-full animate-scale">
+        <div className="border-b border-gray-200 px-8 py-6 flex items-center justify-between">
+          <div>
+            <h2 className="text-2xl font-bold text-gray-900">{title}</h2>
+            <p className="text-sm text-gray-600 mt-1">{subtitle}</p>
+          </div>
+          <button onClick={onClose} className="p-2 hover:bg-gray-100 rounded-xl transition-colors">
+            <X className="w-6 h-6 text-gray-500" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="px-8 py-6 space-y-5">
+          {children}
+
+          {error && (
+            <div className="bg-red-50 border-2 border-red-200 text-red-600 px-4 py-3 rounded-xl text-sm">
+              {error}
+            </div>
+          )}
+
+          <div className="flex gap-3 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex-1 py-3 px-6 border-2 border-gray-200 text-gray-700 rounded-xl hover:bg-gray-50 transition-all font-semibold"
+              disabled={isSubmitting}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="flex-1 py-3 px-6 bg-purple-600 text-white rounded-xl hover:bg-purple-700 transition-all font-semibold shadow-lg shadow-purple-200 disabled:opacity-50 disabled:cursor-not-allowed"
+              disabled={isSubmitting}
+            >
+              {isSubmitting ? 'Saving...' : submitLabel}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+// Checks a new password and its confirmation; throws so PasswordFormModal shows the message
+const checkNewPassword = (password, confirmPassword) => {
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    throw new Error(`Password must be at least ${MIN_PASSWORD_LENGTH} characters`);
+  }
+  if (password !== confirmPassword) {
+    throw new Error('The passwords do not match');
+  }
+};
+
+// Change own password
+const ChangePasswordModal = ({ isOpen, onClose, onChanged }) => {
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+
+  useEffect(() => {
+    if (isOpen) {
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+    }
+  }, [isOpen]);
+
+  const handleSubmit = async () => {
+    checkNewPassword(newPassword, confirmPassword);
+    await api.changePassword(currentPassword, newPassword);
+    onChanged();
+  };
+
+  return (
+    <PasswordFormModal
+      isOpen={isOpen}
+      onClose={onClose}
+      title="Change Password"
+      subtitle="Other devices logged in as you will be logged out"
+      onSubmit={handleSubmit}
+      submitLabel="Change Password"
+    >
+      <div>
+        <label className="block text-sm font-semibold text-gray-700 mb-2">Current Password</label>
+        <PasswordInput value={currentPassword} onChange={setCurrentPassword} autoComplete="current-password" />
+      </div>
+      <div>
+        <label className="block text-sm font-semibold text-gray-700 mb-2">New Password</label>
+        <PasswordInput value={newPassword} onChange={setNewPassword} placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`} />
+      </div>
+      <div>
+        <label className="block text-sm font-semibold text-gray-700 mb-2">Confirm New Password</label>
+        <PasswordInput value={confirmPassword} onChange={setConfirmPassword} />
+      </div>
+    </PasswordFormModal>
+  );
+};
+
+// Create another admin account
+const AdminFormModal = ({ isOpen, onClose, onSubmit }) => {
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+
+  useEffect(() => {
+    if (isOpen) {
+      setUsername('');
+      setPassword('');
+      setConfirmPassword('');
+    }
+  }, [isOpen]);
+
+  const handleSubmit = async () => {
+    checkNewPassword(password, confirmPassword);
+    await onSubmit(username.trim(), password);
+  };
+
+  return (
+    <PasswordFormModal
+      isOpen={isOpen}
+      onClose={onClose}
+      title="Add Admin"
+      subtitle="This person can log in to the admin dashboard"
+      onSubmit={handleSubmit}
+      submitLabel="Create Admin"
+    >
+      <div>
+        <label className="block text-sm font-semibold text-gray-700 mb-2">Username</label>
+        <input
+          type="text"
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          placeholder="e.g. carl"
+          autoComplete="off"
+          className="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:outline-none focus:border-purple-500 transition-colors"
+          required
+        />
+        <p className="text-xs text-gray-500 mt-1">3-32 characters: letters, numbers, dot, dash or underscore</p>
+      </div>
+      <div>
+        <label className="block text-sm font-semibold text-gray-700 mb-2">Password</label>
+        <PasswordInput value={password} onChange={setPassword} placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`} />
+      </div>
+      <div>
+        <label className="block text-sm font-semibold text-gray-700 mb-2">Confirm Password</label>
+        <PasswordInput value={confirmPassword} onChange={setConfirmPassword} />
+      </div>
+    </PasswordFormModal>
+  );
+};
+
 // Success Toast Notification Component
 const SuccessToast = ({ message, isOpen, onClose }) => {
   useEffect(() => {
@@ -737,8 +993,15 @@ const Dashboard = ({ onLogout }) => {
   const [isUploading, setIsUploading] = useState(false);
   const [deleteConfirmAd, setDeleteConfirmAd] = useState(null);
 
+  // Admin account state
+  const [currentAdmin, setCurrentAdmin] = useState(null);
+  const [admins, setAdmins] = useState([]);
+  const [showAdminForm, setShowAdminForm] = useState(false);
+  const [showChangePassword, setShowChangePassword] = useState(false);
+
   useEffect(() => {
     loadData();
+    loadCurrentAdmin();
   }, []);
 
   useEffect(() => {
@@ -746,6 +1009,8 @@ const Dashboard = ({ onLogout }) => {
       loadAllUsers();
     } else if (activeTab === 'ads') {
       loadClientAdvertisements();
+    } else if (activeTab === 'admins') {
+      loadAdmins();
     }
   }, [activeTab, searchQuery]);
 
@@ -793,6 +1058,50 @@ const Dashboard = ({ onLogout }) => {
       console.error('Failed to load client advertisements:', error);
       alert('Failed to load advertisements. Please try again.');
     }
+  };
+
+  const loadCurrentAdmin = async () => {
+    try {
+      setCurrentAdmin(await api.getMe());
+    } catch (error) {
+      console.error('Failed to load current admin:', error);
+    }
+  };
+
+  const loadAdmins = async () => {
+    try {
+      setAdmins(await api.getAdmins());
+    } catch (error) {
+      console.error('Failed to load admins:', error);
+      alert('Failed to load admins. Please try again.');
+    }
+  };
+
+  const handleCreateAdmin = async (username, password) => {
+    await api.createAdmin(username, password);
+    setSuccessMessage(`Admin "${username.toLowerCase()}" created successfully!`);
+    setShowSuccess(true);
+    setShowAdminForm(false);
+    loadAdmins();
+  };
+
+  const handleDeleteAdmin = async (admin) => {
+    if (!confirm(`Delete admin "${admin.username}"? They will no longer be able to log in.`)) return;
+
+    try {
+      await api.deleteAdmin(admin._id);
+      setSuccessMessage('Admin deleted successfully!');
+      setShowSuccess(true);
+      loadAdmins();
+    } catch (error) {
+      alert(error.message);
+    }
+  };
+
+  const handlePasswordChanged = () => {
+    setShowChangePassword(false);
+    setSuccessMessage('Password changed successfully!');
+    setShowSuccess(true);
   };
 
   const handleFileSelect = (e) => {
@@ -1118,13 +1427,29 @@ const Dashboard = ({ onLogout }) => {
                 <p className="text-sm text-gray-600">Invoice Management</p>
               </div>
             </div>
-            <button
-              onClick={onLogout}
-              className="flex items-center gap-2 px-4 py-2 text-gray-700 hover:text-gray-900 hover:bg-gray-100 rounded-lg transition-all"
-            >
-              <LogOut className="w-5 h-5" />
-              <span className="hidden sm:inline font-medium">Logout</span>
-            </button>
+            <div className="flex items-center gap-2">
+              {currentAdmin && (
+                <span className="hidden md:flex items-center gap-2 px-3 py-2 text-sm text-gray-600">
+                  <Shield className="w-4 h-4 text-purple-600" />
+                  {currentAdmin.username}
+                </span>
+              )}
+              <button
+                onClick={() => setShowChangePassword(true)}
+                className="flex items-center gap-2 px-4 py-2 text-gray-700 hover:text-gray-900 hover:bg-gray-100 rounded-lg transition-all"
+                title="Change password"
+              >
+                <KeyRound className="w-5 h-5" />
+                <span className="hidden sm:inline font-medium">Change Password</span>
+              </button>
+              <button
+                onClick={onLogout}
+                className="flex items-center gap-2 px-4 py-2 text-gray-700 hover:text-gray-900 hover:bg-gray-100 rounded-lg transition-all"
+              >
+                <LogOut className="w-5 h-5" />
+                <span className="hidden sm:inline font-medium">Logout</span>
+              </button>
+            </div>
           </div>
         </div>
       </header>
@@ -1158,6 +1483,15 @@ const Dashboard = ({ onLogout }) => {
               }`}
           >
             Client Advertisement
+          </button>
+          <button
+            onClick={() => setActiveTab('admins')}
+            className={`flex-1 py-3 px-6 rounded-xl font-semibold transition-all ${activeTab === 'admins'
+              ? 'bg-purple-600 text-white shadow-lg'
+              : 'text-gray-600 hover:bg-gray-100'
+              }`}
+          >
+            Admins
           </button>
         </div>
       </div>
@@ -1214,6 +1548,7 @@ const Dashboard = ({ onLogout }) => {
                       <th className="text-left py-4 px-4 font-semibold text-gray-700">Company</th>
                       <th className="text-left py-4 px-4 font-semibold text-gray-700">Phone</th>
                       <th className="text-left py-4 px-4 font-semibold text-gray-700">Email</th>
+                      <th className="text-left py-4 px-4 font-semibold text-gray-700">Login</th>
                       <th className="text-left py-4 px-4 font-semibold text-gray-700">Address</th>
                       <th className="text-left py-4 px-4 font-semibold text-gray-700">Org Nr</th>
                       <th className="text-right py-4 px-4 font-semibold text-gray-700">Actions</th>
@@ -1236,6 +1571,18 @@ const Dashboard = ({ onLogout }) => {
                             <Mail className="w-4 h-4 text-gray-400" />
                             <span className="text-gray-700">{user.company_email || '-'}</span>
                           </div>
+                        </td>
+                        <td className="py-4 px-4">
+                          {user.password_set_at ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-green-50 text-green-700 text-xs font-semibold whitespace-nowrap">
+                              <Lock className="w-3 h-3" />
+                              Password set
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center px-2 py-1 rounded-lg bg-gray-100 text-gray-600 text-xs font-semibold whitespace-nowrap">
+                              No password yet
+                            </span>
+                          )}
                         </td>
                         <td className="py-4 px-4">
                           <div className="text-gray-700">
@@ -1276,6 +1623,78 @@ const Dashboard = ({ onLogout }) => {
                 </table>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Admin Accounts Panel */}
+      {activeTab === 'admins' && (
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8">
+          <div className="bg-white rounded-3xl shadow-xl p-6 sm:p-8 animate-slide-up">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+              <div>
+                <h2 className="text-2xl font-bold text-gray-900">Admin Accounts</h2>
+                <p className="text-sm text-gray-600 mt-1">People who can log in to this dashboard</p>
+              </div>
+              <button
+                onClick={() => setShowAdminForm(true)}
+                className="px-6 py-2 bg-purple-600 text-white rounded-xl hover:bg-purple-700 transition-all font-semibold shadow-lg flex items-center gap-2 whitespace-nowrap self-start sm:self-auto"
+              >
+                <UserPlus className="w-5 h-5" />
+                <span>Add Admin</span>
+              </button>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full">
+                <thead>
+                  <tr className="border-b-2 border-gray-200">
+                    <th className="text-left py-4 px-4 font-semibold text-gray-700">Username</th>
+                    <th className="text-left py-4 px-4 font-semibold text-gray-700">Created</th>
+                    <th className="text-left py-4 px-4 font-semibold text-gray-700">Last Login</th>
+                    <th className="text-right py-4 px-4 font-semibold text-gray-700">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {admins.map((admin) => {
+                    const isMe = currentAdmin && currentAdmin._id === admin._id;
+                    return (
+                      <tr key={admin._id} className="border-b border-gray-100 hover:bg-gray-50 transition-colors">
+                        <td className="py-4 px-4">
+                          <div className="flex items-center gap-2">
+                            <Shield className="w-4 h-4 text-purple-600" />
+                            <span className="font-semibold text-gray-900">{admin.username}</span>
+                            {isMe && (
+                              <span className="px-2 py-0.5 rounded-lg bg-purple-50 text-purple-700 text-xs font-semibold">you</span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-4 px-4 text-gray-700">
+                          {formatDate(admin.created_at)}
+                          {admin.created_by && <span className="text-gray-500 text-sm ml-2">by {admin.created_by}</span>}
+                        </td>
+                        <td className="py-4 px-4 text-gray-700">
+                          {admin.last_login_at ? formatDate(admin.last_login_at) : 'Never'}
+                        </td>
+                        <td className="py-4 px-4">
+                          <div className="flex justify-end">
+                            {!isMe && (
+                              <button
+                                onClick={() => handleDeleteAdmin(admin)}
+                                className="p-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                                title="Delete"
+                              >
+                                <Trash2 className="w-5 h-5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
@@ -1867,6 +2286,18 @@ const Dashboard = ({ onLogout }) => {
         onClose={() => setDeleteConfirmAd(null)}
         onConfirm={handleDeleteAd}
         userName="this advertisement"
+      />
+
+      <AdminFormModal
+        isOpen={showAdminForm}
+        onClose={() => setShowAdminForm(false)}
+        onSubmit={handleCreateAdmin}
+      />
+
+      <ChangePasswordModal
+        isOpen={showChangePassword}
+        onClose={() => setShowChangePassword(false)}
+        onChanged={handlePasswordChanged}
       />
 
       <SuccessToast

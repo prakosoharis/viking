@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Upload, LogOut, CheckCircle, Image as ImageIcon, Phone, Calendar, Camera, X, User, Mail, Building2, MapPin, Hash, ChevronDown, Send, AlertCircle, Clock, FileText, ExternalLink } from 'lucide-react';
+import { Upload, LogOut, CheckCircle, Image as ImageIcon, Phone, Calendar, Camera, X, User, Mail, Building2, MapPin, Hash, ChevronDown, Send, AlertCircle, Clock, FileText, ExternalLink, KeyRound, Eye, EyeOff, Lock } from 'lucide-react';
 import api from './api';
 
 // Storage key for current user session (still use localStorage for session)
@@ -182,61 +182,375 @@ const SuccessModal = ({ isOpen, onClose, count }) => {
   );
 };
 
-// Login Screen Component
-const LoginScreen = ({ onLogin }) => {
-  const [phone, setPhone] = useState('');
+// Same minimum as backend/passwords.js
+const MIN_PASSWORD_LENGTH = 8;
 
-  const handleSubmit = (e) => {
-    e.preventDefault();
-    if (phone.trim()) {
-      onLogin(phone.trim());
+// Returns an error message for a new password and its confirmation, or ''
+const newPasswordError = (password, confirmPassword) => {
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    return `Password must be at least ${MIN_PASSWORD_LENGTH} characters`;
+  }
+  if (password !== confirmPassword) {
+    return 'The passwords do not match';
+  }
+  return '';
+};
+
+const PhoneInput = ({ value, onChange }) => (
+  <div className="relative">
+    <Phone className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-400" />
+    <input
+      type="tel"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder="+47 912 34 567"
+      autoComplete="username"
+      className="w-full pl-12 pr-4 py-4 border-2 border-gray-200 rounded-xl focus:outline-none focus:border-blue-500 transition-colors text-lg"
+      required
+    />
+  </div>
+);
+
+// Password field with a show/hide toggle
+const PasswordInput = ({ value, onChange, placeholder = '••••••••', autoComplete = 'current-password' }) => {
+  const [visible, setVisible] = useState(false);
+
+  return (
+    <div className="relative">
+      <Lock className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-400" />
+      <input
+        type={visible ? 'text' : 'password'}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        autoComplete={autoComplete}
+        className="w-full pl-12 pr-12 py-4 border-2 border-gray-200 rounded-xl focus:outline-none focus:border-blue-500 transition-colors text-lg"
+        required
+      />
+      <button
+        type="button"
+        onClick={() => setVisible(prev => !prev)}
+        className="absolute right-4 top-1/2 -translate-y-1/2 p-1 text-gray-400 hover:text-gray-600"
+        title={visible ? 'Hide password' : 'Show password'}
+      >
+        {visible ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+      </button>
+    </div>
+  );
+};
+
+const FieldLabel = ({ children }) => (
+  <label className="block text-sm font-semibold text-gray-700 mb-3">{children}</label>
+);
+
+const FormMessage = ({ type = 'error', children }) => {
+  if (!children) return null;
+
+  const colors = type === 'error'
+    ? 'bg-red-50 border-red-200 text-red-600'
+    : 'bg-blue-50 border-blue-200 text-blue-700';
+
+  return (
+    <div className={`${colors} border-2 px-4 py-3 rounded-xl text-sm font-medium`}>
+      {children}
+    </div>
+  );
+};
+
+const SubmitButton = ({ isSubmitting, children }) => (
+  <button
+    type="submit"
+    disabled={isSubmitting}
+    className="w-full py-4 bg-blue-600 text-white rounded-xl hover:bg-blue-700 transition-all font-semibold text-lg shadow-lg shadow-blue-200 hover:shadow-xl disabled:opacity-60 disabled:cursor-not-allowed"
+  >
+    {isSubmitting ? 'Please wait...' : children}
+  </button>
+);
+
+const LinkButton = ({ onClick, children }) => (
+  <button type="button" onClick={onClick} className="text-sm font-semibold text-blue-600 hover:text-blue-700">
+    {children}
+  </button>
+);
+
+// Card shared by the login, first-time setup, forgot and reset screens
+const AuthCard = ({ subtitle, children }) => (
+  <div className="min-h-screen flex flex-col">
+    <div className="flex-1 flex items-center justify-center p-4">
+      <div className="w-full max-w-md">
+        <div className="bg-white rounded-3xl shadow-2xl p-8 animate-slide-up">
+          <div className="text-center mb-8">
+            <div className="w-20 h-20 flex items-center justify-center mx-auto mb-4">
+              <img src="/logo.png" alt="Company Logo" className="w-full h-full object-contain" />
+            </div>
+            <h1 className="text-3xl font-bold text-gray-900 mb-2">CLICKZ</h1>
+            <p className="text-gray-600">{subtitle}</p>
+          </div>
+          {children}
+        </div>
+      </div>
+    </div>
+
+    {/* Footer */}
+    <Footer />
+  </div>
+);
+
+// Runs a form action with a busy flag and shows its error message
+const useFormAction = () => {
+  const [error, setError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const run = async (action) => {
+    setIsSubmitting(true);
+    setError('');
+    try {
+      await action();
+    } catch (err) {
+      setError(err.message || 'Something went wrong. Please try again.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
-  return (
-    <div className="min-h-screen flex flex-col">
-      <div className="flex-1 flex items-center justify-center p-4">
-        <div className="w-full max-w-md">
-          <div className="bg-white rounded-3xl shadow-2xl p-8 animate-slide-up">
-            <div className="text-center mb-8">
-              <div className="w-20 h-20 flex items-center justify-center mx-auto mb-4">
-                <img src="/logo.png" alt="Company Logo" className="w-full h-full object-contain" />
-              </div>
-              <h1 className="text-3xl font-bold text-gray-900 mb-2">CLICKZ</h1>
-              <p className="text-gray-600">Enter your phone number to continue</p>
-            </div>
+  return { error, setError, isSubmitting, run };
+};
 
-            <form onSubmit={handleSubmit} className="space-y-6">
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-3">
-                  Phone Number
-                </label>
-                <div className="relative">
-                  <Phone className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-400" />
-                  <input
-                    type="tel"
-                    value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
-                    placeholder="+62 812 3456 7890"
-                    className="w-full pl-12 pr-4 py-4 border-2 border-gray-200 rounded-xl focus:outline-none focus:border-blue-500 transition-colors text-lg"
-                    required
-                  />
-                </div>
-              </div>
+// Login Screen Component
+// Modes: 'login' (phone number + password), 'setup' (first password for accounts created
+// before passwords existed) and 'forgot' (email a reset link to the recovery email)
+const LoginScreen = ({ onLogin }) => {
+  const [mode, setMode] = useState('login');
+  const [phone, setPhone] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [notice, setNotice] = useState('');
+  const { error, setError, isSubmitting, run } = useFormAction();
 
-              <button
-                type="submit"
-                className="w-full py-4 bg-blue-600 text-white rounded-xl hover:bg-blue-700 transition-all font-semibold text-lg shadow-lg shadow-blue-200 hover:shadow-xl"
-              >
-                Continue
-              </button>
-            </form>
+  const switchMode = (nextMode) => {
+    setMode(nextMode);
+    setPassword('');
+    setConfirmPassword('');
+    setNotice('');
+    setError('');
+  };
+
+  const handleLogin = (e) => {
+    e.preventDefault();
+    run(async () => {
+      try {
+        onLogin(await api.login(phone.trim(), password));
+      } catch (err) {
+        if (err.code !== 'PASSWORD_NOT_SET') throw err;
+        if (!err.canSetUp) {
+          throw new Error('Your account has no password yet. Use "Forgot password?" or ask your administrator to set one.');
+        }
+        switchMode('setup');
+      }
+    });
+  };
+
+  const handleSetup = (e) => {
+    e.preventDefault();
+    const passwordError = newPasswordError(password, confirmPassword);
+    if (passwordError) {
+      setError(passwordError);
+      return;
+    }
+    run(async () => onLogin(await api.setupPassword(phone.trim(), password)));
+  };
+
+  const handleForgot = (e) => {
+    e.preventDefault();
+    setNotice('');
+    run(async () => {
+      const result = await api.forgotPassword(phone.trim());
+      setNotice(result.message);
+    });
+  };
+
+  if (mode === 'setup') {
+    return (
+      <AuthCard subtitle="Create your password">
+        <form onSubmit={handleSetup} className="space-y-6">
+          <FormMessage type="info">
+            Welcome! Your account ({phone.trim()}) doesn't have a password yet.
+            Create one now. Next time, log in with your phone number and this password.
+          </FormMessage>
+          <div>
+            <FieldLabel>New Password</FieldLabel>
+            <PasswordInput
+              value={password}
+              onChange={setPassword}
+              placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
+              autoComplete="new-password"
+            />
           </div>
-        </div>
-      </div>
+          <div>
+            <FieldLabel>Confirm Password</FieldLabel>
+            <PasswordInput value={confirmPassword} onChange={setConfirmPassword} autoComplete="new-password" />
+          </div>
+          <FormMessage>{error}</FormMessage>
+          <SubmitButton isSubmitting={isSubmitting}>Save Password &amp; Continue</SubmitButton>
+          <div className="text-center">
+            <LinkButton onClick={() => switchMode('login')}>Back to login</LinkButton>
+          </div>
+        </form>
+      </AuthCard>
+    );
+  }
 
-      {/* Footer */}
-      <Footer />
+  if (mode === 'forgot') {
+    return (
+      <AuthCard subtitle="Reset your password">
+        <form onSubmit={handleForgot} className="space-y-6">
+          <p className="text-sm text-gray-600">
+            Enter your phone number. We'll email a reset link to the recovery email on your account.
+          </p>
+          <div>
+            <FieldLabel>Phone Number</FieldLabel>
+            <PhoneInput value={phone} onChange={setPhone} />
+          </div>
+          <FormMessage type="info">{notice}</FormMessage>
+          <FormMessage>{error}</FormMessage>
+          <SubmitButton isSubmitting={isSubmitting}>Send Reset Link</SubmitButton>
+          <p className="text-xs text-gray-500 text-center">
+            No recovery email on your account? Ask your administrator to set a new password for you.
+          </p>
+          <div className="text-center">
+            <LinkButton onClick={() => switchMode('login')}>Back to login</LinkButton>
+          </div>
+        </form>
+      </AuthCard>
+    );
+  }
+
+  return (
+    <AuthCard subtitle="Log in with your phone number and password">
+      <form onSubmit={handleLogin} className="space-y-6">
+        <div>
+          <FieldLabel>Phone Number</FieldLabel>
+          <PhoneInput value={phone} onChange={setPhone} />
+        </div>
+        <div>
+          <FieldLabel>Password</FieldLabel>
+          <PasswordInput value={password} onChange={setPassword} />
+        </div>
+        <FormMessage>{error}</FormMessage>
+        <SubmitButton isSubmitting={isSubmitting}>Log In</SubmitButton>
+        <div className="text-center">
+          <LinkButton onClick={() => switchMode('forgot')}>Forgot password?</LinkButton>
+        </div>
+      </form>
+    </AuthCard>
+  );
+};
+
+// Opened from the emailed reset link
+const ResetPasswordScreen = ({ token, onDone, onCancel }) => {
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const { error, setError, isSubmitting, run } = useFormAction();
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    const passwordError = newPasswordError(password, confirmPassword);
+    if (passwordError) {
+      setError(passwordError);
+      return;
+    }
+    run(async () => onDone(await api.resetPassword(token, password)));
+  };
+
+  return (
+    <AuthCard subtitle="Choose a new password">
+      <form onSubmit={handleSubmit} className="space-y-6">
+        <div>
+          <FieldLabel>New Password</FieldLabel>
+          <PasswordInput
+            value={password}
+            onChange={setPassword}
+            placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
+            autoComplete="new-password"
+          />
+        </div>
+        <div>
+          <FieldLabel>Confirm Password</FieldLabel>
+          <PasswordInput value={confirmPassword} onChange={setConfirmPassword} autoComplete="new-password" />
+        </div>
+        <FormMessage>{error}</FormMessage>
+        <SubmitButton isSubmitting={isSubmitting}>Save New Password</SubmitButton>
+        <div className="text-center">
+          <LinkButton onClick={onCancel}>Back to login</LinkButton>
+        </div>
+      </form>
+    </AuthCard>
+  );
+};
+
+// Change own password from the dashboard
+const ChangePasswordModal = ({ isOpen, onClose, onChanged }) => {
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const { error, setError, isSubmitting, run } = useFormAction();
+
+  useEffect(() => {
+    if (isOpen) {
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setError('');
+    }
+  }, [isOpen]);
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    const passwordError = newPasswordError(newPassword, confirmPassword);
+    if (passwordError) {
+      setError(passwordError);
+      return;
+    }
+    run(async () => onChanged(await api.changePassword(currentPassword, newPassword)));
+  };
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm animate-fade-in">
+      <div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-8 animate-scale">
+        <div className="flex items-start justify-between mb-6">
+          <div>
+            <h2 className="text-2xl font-bold text-gray-900">Change Password</h2>
+            <p className="text-sm text-gray-600 mt-1">Other devices logged in to the web app will be logged out</p>
+          </div>
+          <button onClick={onClose} className="p-2 hover:bg-gray-100 rounded-xl transition-colors">
+            <X className="w-6 h-6 text-gray-500" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-5">
+          <div>
+            <FieldLabel>Current Password</FieldLabel>
+            <PasswordInput value={currentPassword} onChange={setCurrentPassword} />
+          </div>
+          <div>
+            <FieldLabel>New Password</FieldLabel>
+            <PasswordInput
+              value={newPassword}
+              onChange={setNewPassword}
+              placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
+              autoComplete="new-password"
+            />
+          </div>
+          <div>
+            <FieldLabel>Confirm New Password</FieldLabel>
+            <PasswordInput value={confirmPassword} onChange={setConfirmPassword} autoComplete="new-password" />
+          </div>
+          <FormMessage>{error}</FormMessage>
+          <SubmitButton isSubmitting={isSubmitting}>Change Password</SubmitButton>
+        </form>
+      </div>
     </div>
   );
 };
@@ -262,6 +576,7 @@ const Dashboard = ({ user, onLogout }) => {
   const [uploadCount, setUploadCount] = useState(0);
   const [expandedSession, setExpandedSession] = useState(null);
   const [clientAdvertisements, setClientAdvertisements] = useState([]);
+  const [showChangePassword, setShowChangePassword] = useState(false);
 
   useEffect(() => {
     loadUploads();
@@ -487,13 +802,23 @@ const Dashboard = ({ user, onLogout }) => {
                 <p className="text-sm text-gray-600">{user.phone_number}</p>
               </div>
             </div>
-            <button
-              onClick={onLogout}
-              className="flex items-center gap-2 px-4 py-2 text-gray-700 hover:text-gray-900 hover:bg-gray-100 rounded-lg transition-all"
-            >
-              <LogOut className="w-5 h-5" />
-              <span className="hidden sm:inline font-medium">Logout</span>
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => setShowChangePassword(true)}
+                className="flex items-center gap-2 px-4 py-2 text-gray-700 hover:text-gray-900 hover:bg-gray-100 rounded-lg transition-all"
+                title="Change password"
+              >
+                <KeyRound className="w-5 h-5" />
+                <span className="hidden sm:inline font-medium">Password</span>
+              </button>
+              <button
+                onClick={onLogout}
+                className="flex items-center gap-2 px-4 py-2 text-gray-700 hover:text-gray-900 hover:bg-gray-100 rounded-lg transition-all"
+              >
+                <LogOut className="w-5 h-5" />
+                <span className="hidden sm:inline font-medium">Logout</span>
+              </button>
+            </div>
           </div>
         </div>
       </header>
@@ -914,48 +1239,84 @@ const Dashboard = ({ user, onLogout }) => {
         count={uploadCount}
       />
 
+      <ChangePasswordModal
+        isOpen={showChangePassword}
+        onClose={() => setShowChangePassword(false)}
+        onChanged={() => {
+          setShowChangePassword(false);
+          alert('Your password has been changed.');
+        }}
+      />
+
       {/* Footer */}
       <Footer />
     </div>
   );
 };
 
+// Reset links look like https://clickz.co.no/#reset=<token>
+const getResetTokenFromUrl = () => {
+  const match = window.location.hash.match(/^#reset=([a-f0-9]+)$/);
+  return match ? match[1] : null;
+};
+
+const clearResetTokenFromUrl = () => {
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+};
+
 // Main App Component
 function App() {
   const [currentUser, setCurrentUser] = useState(null);
+  const [resetToken, setResetToken] = useState(getResetTokenFromUrl);
 
   useEffect(() => {
-    // Load current user from localStorage
+    // Load current user from localStorage. Sessions saved before password login
+    // have no token, so those users log in again (and set a password if needed).
     const saved = localStorage.getItem(STORAGE_KEY_CURRENT_USER);
-    if (saved) {
+    if (saved && api.getToken()) {
       setCurrentUser(JSON.parse(saved));
+    } else {
+      localStorage.removeItem(STORAGE_KEY_CURRENT_USER);
     }
+
+    // The backend rejected our token (expired, or the password was changed elsewhere)
+    const handleUnauthorized = () => {
+      setCurrentUser(null);
+      localStorage.removeItem(STORAGE_KEY_CURRENT_USER);
+    };
+
+    window.addEventListener('user-unauthorized', handleUnauthorized);
+    return () => window.removeEventListener('user-unauthorized', handleUnauthorized);
   }, []);
 
-  const handleLogin = async (phoneNumber) => {
-    try {
-      const user = await api.login(phoneNumber);
-      setCurrentUser(user);
-      localStorage.setItem(STORAGE_KEY_CURRENT_USER, JSON.stringify(user));
-    } catch (error) {
-      console.error('Login failed:', error);
+  const handleLogin = (user) => {
+    setCurrentUser(user);
+    localStorage.setItem(STORAGE_KEY_CURRENT_USER, JSON.stringify(user));
+  };
 
-      // Check if it's a "user not found" error
-      if (error.message && error.message.includes('not registered')) {
-        alert(
-          'Phone number not registered.\n\n' +
-          'Please contact your administrator to create an account for you.'
-        );
-      } else {
-        alert('Login failed. Please try again.');
-      }
-    }
+  const closeResetScreen = () => {
+    clearResetTokenFromUrl();
+    setResetToken(null);
   };
 
   const handleLogout = () => {
     setCurrentUser(null);
     localStorage.removeItem(STORAGE_KEY_CURRENT_USER);
+    api.clearToken();
   };
+
+  if (resetToken) {
+    return (
+      <ResetPasswordScreen
+        token={resetToken}
+        onDone={(user) => {
+          closeResetScreen();
+          handleLogin(user);
+        }}
+        onCancel={closeResetScreen}
+      />
+    );
+  }
 
   return (
     <>

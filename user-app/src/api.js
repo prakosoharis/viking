@@ -1,6 +1,7 @@
 import axios from 'axios';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001/api';
+const TOKEN_KEY = 'invoice_user_token';
 
 // Configure axios
 axios.defaults.timeout = 120000; // 120 seconds for large uploads
@@ -8,22 +9,97 @@ axios.defaults.maxContentLength = 50 * 1024 * 1024; // 50MB
 axios.defaults.maxBodyLength = 50 * 1024 * 1024; // 50MB
 
 class ApiService {
-  // User endpoints
-  async login(phoneNumber) {
-    const response = await fetch(`${API_BASE_URL}/users/login`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ phone_number: phoneNumber }),
+  // ---------- Session ----------
+  getToken() {
+    return localStorage.getItem(TOKEN_KEY);
+  }
+
+  setToken(token) {
+    localStorage.setItem(TOKEN_KEY, token);
+  }
+
+  clearToken() {
+    localStorage.removeItem(TOKEN_KEY);
+  }
+
+  authHeaders() {
+    const token = this.getToken();
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  }
+
+  // The backend rejected our token (expired, or the password was changed elsewhere)
+  handleUnauthorized() {
+    this.clearToken();
+    window.dispatchEvent(new Event('user-unauthorized'));
+  }
+
+  // POST JSON; errors carry the backend's message and code (e.g. PASSWORD_NOT_SET)
+  async postJson(path, body, errorMessage, options = {}) {
+    const response = await fetch(`${API_BASE_URL}${path}`, {
+      method: options.method || 'POST',
+      headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+      body: JSON.stringify(body),
     });
 
+    const data = await response.json().catch(() => ({}));
+
     if (!response.ok) {
-      const errorData = await response.json();
-      throw new Error(errorData.error || 'Login failed');
+      const error = new Error(data.error || errorMessage);
+      error.code = data.code;
+      error.canSetUp = data.can_set_up;
+      throw error;
     }
 
-    return response.json();
+    return data;
+  }
+
+  // Login, first-time setup, reset and change all answer with { user, token }
+  saveSession(data) {
+    this.setToken(data.token);
+    return data.user;
+  }
+
+  // ---------- User endpoints ----------
+  async login(phoneNumber, password) {
+    const data = await this.postJson('/users/login', { phone_number: phoneNumber, password }, 'Login failed');
+    return this.saveSession(data);
+  }
+
+  async setupPassword(phoneNumber, newPassword) {
+    const data = await this.postJson(
+      '/users/setup-password',
+      { phone_number: phoneNumber, new_password: newPassword },
+      'Failed to set password'
+    );
+    return this.saveSession(data);
+  }
+
+  async forgotPassword(phoneNumber) {
+    return this.postJson('/users/forgot-password', { phone_number: phoneNumber }, 'Failed to request a reset link');
+  }
+
+  async resetPassword(token, newPassword) {
+    const data = await this.postJson(
+      '/users/reset-password',
+      { token, new_password: newPassword },
+      'Failed to reset password'
+    );
+    return this.saveSession(data);
+  }
+
+  async changePassword(currentPassword, newPassword) {
+    try {
+      const data = await this.postJson(
+        '/users/me/password',
+        { current_password: currentPassword, new_password: newPassword },
+        'Failed to change password',
+        { method: 'PUT', headers: this.authHeaders() }
+      );
+      return this.saveSession(data);
+    } catch (error) {
+      if (error.code === 'LOGIN_REQUIRED') this.handleUnauthorized();
+      throw error;
+    }
   }
 
   // Helper to convert File to Base64
@@ -75,6 +151,7 @@ class ApiService {
           maxBodyLength: 50 * 1024 * 1024,
           headers: {
             'Content-Type': 'application/json',
+            ...this.authHeaders(),
           }
         });
 
@@ -97,6 +174,7 @@ class ApiService {
           maxBodyLength: 50 * 1024 * 1024,
           headers: {
             'Content-Type': 'multipart/form-data',
+            ...this.authHeaders(),
           }
         });
 
@@ -105,6 +183,7 @@ class ApiService {
     } catch (error) {
       if (error.response) {
         // Server responded with error
+        if (error.response.status === 401) this.handleUnauthorized();
         throw new Error(error.response.data.error || `Upload failed: ${error.response.status}`);
       } else if (error.request) {
         // Request made but no response
@@ -127,7 +206,14 @@ class ApiService {
   }
 
   async getUserUploads(userId) {
-    const response = await fetch(`${API_BASE_URL}/uploads/user/${userId}`);
+    const response = await fetch(`${API_BASE_URL}/uploads/user/${userId}`, {
+      headers: this.authHeaders(),
+    });
+
+    if (response.status === 401) {
+      this.handleUnauthorized();
+      throw new Error('Session expired. Please log in again.');
+    }
 
     if (!response.ok) {
       throw new Error('Failed to fetch uploads');
